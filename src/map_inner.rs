@@ -128,7 +128,10 @@ pub struct MapInner<K, V> {
     /// `hash_builders` is used to hash the keys.
     hash_builders: [RandomState; 2],
     /// `tables` contains the key-value pairs.
-    tables: Vec<Vec<AtomicPtr<KVPair<K, V>>>>,
+    tables: [Box<[AtomicPtr<KVPair<K, V>>]>; 2],
+    /// `table_mask` is `single_table_capacity - 1` when `single_table_capacity` is a power of two
+    /// (and >= 2), or `0` otherwise.
+    table_mask: usize,
     /// `size` is the number of inserted pairs of the hash map.
     size: AtomicUsize,
 
@@ -175,19 +178,22 @@ where
             Some(cap) => cap.overflow_div(2),
             None => capacity.overflow_div(2),
         };
-        let mut tables = Vec::with_capacity(2);
-
-        for _ in 0_u32..2 {
+        let make_table = || {
             let mut table = Vec::with_capacity(single_table_capacity);
-            for _ in 0..single_table_capacity {
-                table.push(AtomicPtr::null());
-            }
-            tables.push(table);
-        }
+            table.resize_with(single_table_capacity, AtomicPtr::null);
+            table.into_boxed_slice()
+        };
+        let tables = [make_table(), make_table()];
+        let table_mask = if single_table_capacity.is_power_of_two() {
+            single_table_capacity.overflow_sub(1)
+        } else {
+            0
+        };
 
         Self {
             hash_builders,
             tables,
+            table_mask,
             size: AtomicUsize::new(0),
             next_copy_idx: AtomicUsize::new(0),
             copied_num: AtomicUsize::new(0),
@@ -206,13 +212,14 @@ where
     }
 
     /// `search` searches the value corresponding to the key.
+    #[inline]
     pub fn search<Q: ?Sized>(&self, key: &Q, guard: &'guard Guard) -> Option<&'guard KVPair<K, V>>
     where
         K: Borrow<Q>,
         Q: Hash + Eq,
     {
-        // TODO: the second hash value could be lazily evaluated.
-        let slot_idx = vec![self.get_index(0, key), self.get_index(1, key)];
+        let slot_idx0 = self.get_index(0, key);
+        let mut slot_idx1: Option<SlotIndex> = None;
         // Because other concurrent `insert` operations may relocate the key during
         // our `search` here, we may miss the key with one-round query.
         // For example, suppose the key is located in `table[1][hash1(key)]` at first:
@@ -231,18 +238,37 @@ where
         // The other technique to deal with it is a logic-clock based counter -- `relocation count`.
         // Each slot contains a counter that records the number of relocations at the slot.
         loop {
-            let mut counters = Vec::with_capacity(4);
-            for i in 0_usize..4 {
-                let (counter, entry, _) = self.get_entry(slot_idx[i.overflowing_rem(2).0], guard);
-                if let Some(pair) = entry {
-                    if key.eq(pair.key.borrow()) {
-                        return entry;
-                    }
+            let (c00, entry00, _) = self.get_entry(slot_idx0, guard);
+            if let Some(pair) = entry00 {
+                if key.eq(pair.key.borrow()) {
+                    return entry00;
                 }
-                counters.push(counter);
             }
+
+            let idx1 = *slot_idx1.get_or_insert_with(|| self.get_index(1, key));
+            let (c01, entry01, _) = self.get_entry(idx1, guard);
+            if let Some(pair) = entry01 {
+                if key.eq(pair.key.borrow()) {
+                    return entry01;
+                }
+            }
+
+            let (c10, entry10, _) = self.get_entry(slot_idx0, guard);
+            if let Some(pair) = entry10 {
+                if key.eq(pair.key.borrow()) {
+                    return entry10;
+                }
+            }
+
+            let (c11, entry11, _) = self.get_entry(idx1, guard);
+            if let Some(pair) = entry11 {
+                if key.eq(pair.key.borrow()) {
+                    return entry11;
+                }
+            }
+
             // Check the counter.
-            if Self::check_counter(counters[0], counters[1], counters[2], counters[3]) {
+            if Self::check_counter(c00, c01, c10, c11) {
                 continue;
             }
             break;
@@ -827,10 +853,14 @@ where
             if next_copy_idx >= capacity {
                 break;
             }
+            let (tbl_idx, slot) = if next_copy_idx < capacity_per_table {
+                (0, next_copy_idx)
+            } else {
+                (1, next_copy_idx.overflow_sub(capacity_per_table))
+            };
             let slot_idx = SlotIndex {
-                // overflow will never happen here.
-                tbl_idx: next_copy_idx.overflow_div(capacity_per_table),
-                slot_idx: next_copy_idx.overflowing_rem(capacity_per_table).0,
+                tbl_idx,
+                slot_idx: slot,
             };
             self.copy_slot(slot_idx, outer_map, guard);
         }
@@ -923,7 +953,12 @@ where
         guard: &'guard Guard,
     ) -> RelocateResult {
         let threshold = self.relocation_threshold();
-        let mut route = Vec::with_capacity(10); // TODO: optimize this.
+        const INLINE_ROUTE_CAP: usize = 16;
+        let mut inline_route = [SlotIndex {
+            tbl_idx: 0,
+            slot_idx: 0,
+        }; INLINE_ROUTE_CAP];
+        let mut heap_route: Vec<SlotIndex> = Vec::new();
         let mut start_level = 0;
         let mut slot_idx = origin_idx;
 
@@ -975,10 +1010,15 @@ where
                     }
 
                     // push the slot into the cuckoo path.
-                    if route.len() <= depth {
-                        route.push(slot_idx);
+                    if depth < INLINE_ROUTE_CAP {
+                        inline_route[depth] = slot_idx;
                     } else {
-                        route[depth] = slot_idx;
+                        let heap_idx = depth.overflow_sub(INLINE_ROUTE_CAP);
+                        if heap_route.len() <= heap_idx {
+                            heap_route.push(slot_idx);
+                        } else {
+                            heap_route[heap_idx] = slot_idx;
+                        }
                     }
                     slot_idx = next_slot_idx;
                 } else {
@@ -993,7 +1033,11 @@ where
             if found {
                 depth = depth.overflow_sub(1);
                 'slot_swap: for i in (0..depth).rev() {
-                    let src_idx = route[i];
+                    let src_idx = if i < INLINE_ROUTE_CAP {
+                        inline_route[i]
+                    } else {
+                        heap_route[i.overflow_sub(INLINE_ROUTE_CAP)]
+                    };
                     let mut src_slot = self.get_slot(src_idx, guard);
                     while Self::slot_state(src_slot) == SlotState::Reloc {
                         if !self.help_relocate(src_idx, false, true, outer_map, guard) {
@@ -1096,6 +1140,7 @@ where
 
     /// `check_counter` checks the relocation count to decide
     /// whether we need to read the slots again.
+    #[inline]
     fn check_counter(c00_u8: u8, c01_u8: u8, c10_u8: u8, c11_u8: u8) -> bool {
         // Normally, the checked condition should be:
         //   c10 >= c00 + 2 && c11 >= c01 + 2 && c11 >= c00 + 3
@@ -1157,17 +1202,19 @@ where
     }
 
     /// `relocation_threshold` returns the threshold of triggering resize.
+    #[inline]
     fn relocation_threshold(&self) -> usize {
         self.tables[0].len()
     }
 
     /// `slot_state` returns the state of the slot.
+    #[inline]
     fn slot_state(slot: SharedPtr<'guard, KVPair<K, V>>) -> SlotState {
-        let (_, _, lower_u2) = slot.decompose();
-        SlotState::from_u8(lower_u2)
+        SlotState::from_u8(slot.lower_u2())
     }
 
     /// `slot_is_empty` checks if the slot is a null pointer.
+    #[inline]
     fn slot_is_empty(slot: SharedPtr<'guard, KVPair<K, V>>) -> bool {
         let raw = slot.as_raw();
         raw.is_null()
@@ -1177,6 +1224,7 @@ where
     /// 1. the relocation count
     /// 2. the key value pair
     /// 3. the state of the slot
+    #[inline]
     fn unwrap_slot(
         slot: SharedPtr<'guard, KVPair<K, V>>,
     ) -> (u8, Option<&'guard KVPair<K, V>>, SlotState) {
@@ -1186,6 +1234,7 @@ where
     }
 
     /// `set_rlcount` sets the relocation count of a slot.
+    #[inline]
     fn set_rlcount(
         slot: SharedPtr<'guard, KVPair<K, V>>,
         rlcount: u8,
@@ -1195,12 +1244,13 @@ where
     }
 
     /// `get_rlcount` returns the relocation count of a slot.
+    #[inline]
     fn get_rlcount(slot: SharedPtr<'guard, KVPair<K, V>>) -> u8 {
-        let (rlcount, _, _) = slot.decompose();
-        rlcount
+        slot.higher_u8()
     }
 
     /// `get_entry` atomically loads the slot and unwrap it.
+    #[inline]
     fn get_entry(
         &self,
         slot_idx: SlotIndex,
@@ -1211,6 +1261,7 @@ where
     }
 
     /// `get_slot` atomically loads the slot.
+    #[inline]
     fn get_slot(
         &self,
         slot_idx: SlotIndex,
@@ -1220,13 +1271,18 @@ where
     }
 
     /// `get_index` hashes the key and return the slot index.
+    #[inline]
     fn get_index<Q: Hash + ?Sized>(&self, tbl_idx: usize, key: &Q) -> SlotIndex {
         let mut hasher = self.hash_builders[tbl_idx].build_hasher();
         key.hash(&mut hasher);
         let hash_value = hasher.finish().cast::<usize>();
         // The conversion from u64 to usize will never fail in a 64-bit env.
         // self.tables[0].len() is always non-zero, so the arithmetic is safe here.
-        let slot_idx = hash_value.overflowing_rem(self.tables[0].len()).0;
+        let slot_idx = if self.table_mask != 0 {
+            hash_value & self.table_mask
+        } else {
+            hash_value.overflowing_rem(self.tables[0].len()).0
+        };
         SlotIndex { tbl_idx, slot_idx }
     }
 

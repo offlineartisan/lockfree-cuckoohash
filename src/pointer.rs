@@ -3,6 +3,10 @@ use crossbeam_epoch::Guard;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const LOWER_U2_MASK: usize = 0x3;
+const HIGHER_U8_DATA_MASK: usize = 0x00FF_FFFF_FFFF_FFFF;
+const RAW_PTR_MASK: usize = 0x00FF_FFFF_FFFF_FFFC;
+
 /// `AtomicPtr` is a pointer which can only be manipulated by
 /// atomic operations.
 #[derive(Debug)]
@@ -39,11 +43,13 @@ impl<T> AtomicPtr<T> {
     }
 
     /// `load` atomically loads the pointer.
+    #[inline]
     pub fn load<'g>(&self, ord: Ordering, _: &'g Guard) -> SharedPtr<'g, T> {
         SharedPtr::from_usize(self.data.load(ord))
     }
 
     /// `compare_and_set` wraps the `compare_exchange` method of `AtomicUsize`.
+    #[inline]
     pub fn compare_and_set<'g>(
         &self,
         current_ptr: SharedPtr<'_, T>,
@@ -86,6 +92,7 @@ impl<T> Copy for SharedPtr<'_, T> {}
 
 impl<T> SharedPtr<'_, T> {
     /// `from_usize` creates a `SharedPtr` from a `usize`.
+    #[inline]
     pub const fn from_usize(data: usize) -> Self {
         SharedPtr {
             data,
@@ -94,69 +101,73 @@ impl<T> SharedPtr<'_, T> {
     }
 
     /// `from_box` creates a `SharedPtr` from a `Box`.
+    #[inline]
     pub fn from_box(b: Box<T>) -> Self {
         Self::from_raw(Box::into_raw(b))
     }
 
     /// `from_raw` creates a `SharedPtr` from a raw pointer.
+    #[inline]
     #[allow(clippy::as_conversions)]
     pub fn from_raw(raw: *const T) -> Self {
         Self::from_usize(raw as usize)
     }
 
     /// `null` returns a null `SharedPtr`.
+    #[inline]
     pub const fn null() -> Self {
         Self::from_usize(0)
     }
 
     /// `into_box` converts the pointer into a Box<T>.
+    #[inline]
     #[must_use]
     pub unsafe fn into_box(self) -> Box<T> {
         Box::from_raw(self.as_mut_raw())
     }
 
     /// `as_usize` converts the pointer to `usize`.
+    #[inline]
     pub const fn as_usize(self) -> usize {
         self.data
     }
 
-    /// `decompose_lower_u2` decomposes the pointer into two parts:
-    /// 1. the higher 62 bits
-    /// 2. the lower 2 bits
-    fn decompose_lower_u2(data: usize) -> (usize, u8) {
-        let mask: usize = 3;
-        // The unwrap is safe here, because we have mask the lower 2 bits.
-        (data & !mask, (data & mask).cast::<u8>())
+    /// `higher_u8` extracts the higher 8 bits.
+    #[inline]
+    pub fn higher_u8(self) -> u8 {
+        self.data.overflow_shr(56).cast::<u8>()
     }
 
-    /// `decompose_higher_u8` decomposes the pointer into two parts:
-    /// 1. the higher 8 bits
-    /// 2. the lower 56 bits
-    fn decompose_higher_u8(data: usize) -> (u8, usize) {
-        let mask: usize = (1_usize.overflowing_shl(56).0).overflow_sub(1);
-        // The conversion is safe here, because we have shifted 56 bits.
-        (data.overflow_shr(56).cast::<u8>(), data & mask)
+    /// `lower_u2` extracts the lower 2 bits.
+    #[inline]
+    pub fn lower_u2(self) -> u8 {
+        (self.data & LOWER_U2_MASK).cast::<u8>()
     }
 
     /// `decompose` decomposes the pointer into three parts:
     /// 1. the higher 8 bits
     /// 2. the raw pointer
     /// 3. the lower 2 bits
+    #[inline]
     #[allow(clippy::as_conversions)]
     pub fn decompose(self) -> (u8, *const T, u8) {
         let data = self.data;
-        let (higher_u62, lower_u2) = Self::decompose_lower_u2(data);
-        let (higher_u8, raw_ptr) = Self::decompose_higher_u8(higher_u62);
-        (higher_u8, raw_ptr as *const T, lower_u2)
+        (
+            data.overflow_shr(56).cast::<u8>(),
+            (data & RAW_PTR_MASK) as *const T,
+            (data & LOWER_U2_MASK).cast::<u8>(),
+        )
     }
 
     /// `as_raw` extracts the raw pointer.
+    #[inline]
+    #[allow(clippy::as_conversions)]
     pub fn as_raw(self) -> *const T {
-        let (_, raw, _) = self.decompose();
-        raw
+        (self.data & RAW_PTR_MASK) as *const T
     }
 
     /// `as_mut_raw` extracts the mutable raw pointer.
+    #[inline]
     #[allow(clippy::as_conversions)]
     pub fn as_mut_raw(self) -> *mut T {
         let const_raw = self.as_raw();
@@ -164,17 +175,19 @@ impl<T> SharedPtr<'_, T> {
     }
 
     /// `with_lower_u2` resets the lower 2 bits of the pointer.
+    #[inline]
     pub fn with_lower_u2(self, lower_u8: u8) -> Self {
-        let mask: usize = 3;
         // Convert a u8 to usize is always safe.
-        Self::from_usize(self.data & !mask | lower_u8.cast::<usize>())
+        Self::from_usize((self.data & !LOWER_U2_MASK) | lower_u8.cast::<usize>())
     }
 
     /// `with_higher_u8` resets the higher 8 bits of pointer.
+    #[inline]
     pub fn with_higher_u8(self, higher_u8: u8) -> Self {
         let data = self.data;
-        let mask: usize = (1_usize.overflowing_shl(56).0).overflow_sub(1);
         // Convert a u8 to usize is always safe.
-        Self::from_usize((data & mask) | ((higher_u8.cast::<usize>()).overflowing_shl(56).0))
+        Self::from_usize(
+            (data & HIGHER_U8_DATA_MASK) | ((higher_u8.cast::<usize>()).overflowing_shl(56).0),
+        )
     }
 }
